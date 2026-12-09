@@ -69,7 +69,7 @@ int main() {
     Display d;
     // Reproduce request 41: known pending target, then a busy query.
     query(true,89,88);
-    assert(!d.gpuWrote(&a) && d.fenceTarget==89 && d.timer.delay==200);
+    assert(!d.gpuWrote(&a) && d.fenceTarget==89 && d.timer.delay==100);
     query(false,0,0,1);
     assert(!d.gpuWrote(&a) && !d.traceGpuComplete && lastReason==4);
     assert(d.fenceFor==&a && d.fenceTarget==89 && d.waits==1);

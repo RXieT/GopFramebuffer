@@ -12,6 +12,7 @@
 #include "NativeSnapshotPin.h"
 #include "NativeTimedPresent.h"
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOUserClient.h>
@@ -310,6 +311,68 @@ extern "C" bool native_adreno_surface_fence(uint64_t first_pa,uint64_t mid_pa,ui
 extern "C" void native_adreno_register_display_wake(void (*cb)(void *ctx),void *ctx) __attribute__((weak_import));
 extern "C" void native_adreno_arm_display_watch(uint32_t r0Target,uint32_t r1Target,uint32_t globalTarget,bool useSurface) __attribute__((weak_import));
 extern "C" void native_adreno_disarm_display_watch(void) __attribute__((weak_import));
+extern "C" IOReturn armcpu_spi_attach(uint32_t intid,bool edge,void (*handler)(void *),void *context,uint32_t *readback,uint64_t *router) __attribute__((weak_import));
+extern "C" IOReturn armcpu_spi_mask(uint32_t intid,bool masked) __attribute__((weak_import));
+// Hardware DPU VBlank IRQ telemetry (SM8550 MDSS 0xae00000 / MDP 0xae01000, GIC SPI 83, INTF_1 VSync bit 27):
+// [0] attached, [1] hard irqs, [2] workloop ticks, [3] instant latches, [4] storm/unknown masks, [5] sw fallback vsyncs.
+extern "C" { volatile uint64_t native_legacy_hw_vblank_stats[6]; }
+struct HwVblankState {
+    IOSimpleLock *lock;
+    volatile uint32_t *mdss;
+    volatile uint32_t *mdp;
+    IOInterruptEventSource *wakeSource;
+    uint64_t absTime;
+    uint64_t contTime;
+    uint32_t seq;
+    bool attached;
+    bool active;
+    bool failed;
+};
+static HwVblankState gHwVblank;
+static constexpr uint32_t kHwVblankIntid = 32u + 83u;
+static constexpr uint32_t kHwVblankBit = 1u << 27;
+static void hwVblankSetLocked(bool on) {
+    if(!gHwVblank.mdp || gHwVblank.active==on)return;
+    volatile uint32_t *mdp=gHwVblank.mdp;
+    const uint32_t en=mdp[0x10/4];
+    if(!on)mdp[0x10/4]=en & ~kHwVblankBit;
+    mdp[0x18/4]=kHwVblankBit;
+    __asm__ volatile("dsb sy" ::: "memory");
+    if(on) {
+        mdp[0x10/4]=en | kHwVblankBit;
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    gHwVblank.active=on;
+}
+static void hwVblankIrq(void *) {
+    if(!gHwVblank.lock)return;
+    const IOInterruptState state=IOSimpleLockLockDisableInterrupt(gHwVblank.lock);
+    volatile uint32_t *mdp=gHwVblank.mdp;
+    volatile uint32_t *mdss=gHwVblank.mdss;
+    if(mdp && gHwVblank.active && (mdp[0x14/4] & mdp[0x10/4] & kHwVblankBit)) {
+        gHwVblank.absTime=mach_absolute_time();
+        gHwVblank.contTime=mach_continuous_time();
+        gHwVblank.seq=gHwVblank.seq+1;
+        mdp[0x18/4]=kHwVblankBit;
+        __asm__ volatile("dsb sy" ::: "memory");
+        __atomic_fetch_add(&native_legacy_hw_vblank_stats[1],1ull,__ATOMIC_RELAXED);
+        if(gHwVblank.wakeSource)gHwVblank.wakeSource->interruptOccurred(nullptr,nullptr,0);
+        // Level-IRQ storm guard: if another unhandled MDP or MDSS subcontroller bit remains asserted,
+        // disable our bit and mask SPI 83 so software vsyncTimer/latchTimer continue seamlessly.
+        if(((mdp[0x14/4] & mdp[0x10/4] & ~kHwVblankBit)!=0) || (mdss && (mdss[0x10/4] & ~1u)!=0)) {
+            gHwVblank.failed=true;
+            hwVblankSetLocked(false);
+            if(&armcpu_spi_mask)armcpu_spi_mask(kHwVblankIntid,true);
+            __atomic_fetch_add(&native_legacy_hw_vblank_stats[4],1ull,__ATOMIC_RELAXED);
+        }
+    } else {
+        gHwVblank.failed=true;
+        hwVblankSetLocked(false);
+        if(&armcpu_spi_mask)armcpu_spi_mask(kHwVblankIntid,true);
+        __atomic_fetch_add(&native_legacy_hw_vblank_stats[4],1ull,__ATOMIC_RELAXED);
+    }
+    IOSimpleLockUnlockEnableInterrupt(gHwVblank.lock,state);
+}
 // The swap lifecycle: native_legacy_ring holds the newest native_legacy_ring_cap events (allocated at start: a static array of this size no longer fits the kernel's data segment), {[0] microseconds since boot (64 bit), [1] event << 56 | slot + 1 << 48 |
 // swaps validated and not retired << 40 | GPU fences outstanding << 24 | the request's tag (24 bits)}. Events: 1 swap validated, 2 fence wait
 // begun, 3 fence passed, 4 flipped to a slot, 5 latched, 6 retired, 7 offered to the GPU copy, 8 blank frame. native_legacy_snap is the 64
@@ -412,6 +475,43 @@ static bool convertHalfRows(volatile void *dst,uint64_t dstLength,uint64_t dstSt
             const uint32_t rv=(r&0x8000)?0:table[r],gv=(g&0x8000)?0:table[g],bv=(b&0x8000)?0:table[b];
             out[x]=0xff000000u|(rv<<16)|(gv<<8)|bv;
         }
+    }
+    return true;
+}
+static bool convertHalfScaledRows(volatile void *dst,uint64_t dstLength,uint64_t dstStride,uint32_t dstWidth,uint32_t dstHeight,
+                                  uint32_t dx,uint32_t dy,uint32_t dw,uint32_t dh,
+                                  const void *src,uint64_t srcLength,uint64_t srcStride,
+                                  uint32_t sx,uint32_t sy,uint32_t sw,uint32_t sh,uint32_t *rowBuf) {
+    const uint8_t *table=halfTable();
+    if(!table || !rowBuf || !dw || !dh || !sw || !sh || dx>dstWidth || dy>dstHeight || dw>dstWidth-dx || dh>dstHeight-dy ||
+       dstStride<uint64_t(dstWidth)*4 || srcStride<uint64_t(sx+sw)*8 ||
+       dstStride*(dstHeight-1)+uint64_t(dstWidth)*4>dstLength || srcStride*(sy+sh-1)+uint64_t(sx+sw)*8>srcLength)return false;
+    const bool wide=!(uintptr_t(dst)&7) && !(dstStride&7);
+    const uint32_t right=dx+dw,bottom=dy+dh;
+    for(uint32_t y=0;y<dstHeight;++y) {
+        if(y<dy || y>=bottom) {
+            for(uint32_t x=0;x<dstWidth;++x)rowBuf[x]=0xff000000u;
+        } else {
+            for(uint32_t x=0;x<dx;++x)rowBuf[x]=0xff000000u;
+            const uint32_t srcY=sy+(uint32_t)(((uint64_t)(y-dy)*sh)/dh);
+            const uint64_t *in=reinterpret_cast<const uint64_t *>(static_cast<const uint8_t *>(src)+srcStride*srcY);
+            for(uint32_t x=0;x<dw;++x) {
+                const uint32_t srcX=sx+(uint32_t)(((uint64_t)x*sw)/dw);
+                const uint64_t p=in[srcX];
+                const uint32_t r=uint32_t(p)&0xffff,g=uint32_t(p>>16)&0xffff,b=uint32_t(p>>32)&0xffff;
+                const uint32_t rv=(r&0x8000)?0:table[r],gv=(g&0x8000)?0:table[g],bv=(b&0x8000)?0:table[b];
+                rowBuf[dx+x]=0xff000000u|(rv<<16)|(gv<<8)|bv;
+            }
+            for(uint32_t x=right;x<dstWidth;++x)rowBuf[x]=0xff000000u;
+        }
+        volatile uint32_t *out=reinterpret_cast<volatile uint32_t *>(static_cast<volatile uint8_t *>(dst)+dstStride*y);
+        uint32_t col=0;
+        if(wide) {
+            volatile uint64_t *out64=reinterpret_cast<volatile uint64_t *>(out);
+            const uint64_t *in64=reinterpret_cast<const uint64_t *>(rowBuf);
+            for(;col+8<=dstWidth;col+=8){out64[col/2]=in64[col/2];out64[col/2+1]=in64[col/2+1];out64[col/2+2]=in64[col/2+2];out64[col/2+3]=in64[col/2+3];}
+        }
+        for(;col<dstWidth;++col)out[col]=rowBuf[col];
     }
     return true;
 }
@@ -548,11 +648,46 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // address 0 at +0x14, stride 0 at +0x24; VIG 1 takes the right half through its own source x), CTL 0 at 0x15000 (flush at +0x18, VIG 0
     // and 1 are bits 0 and 1). i562: a flush of the two pipes latched within 5.4 ms with no start (the panel refreshes by itself).
     struct DirectSlot {OSObject *surface;IOMemoryDescriptor *memory;uint32_t iova;uint64_t used,physical,midPhysical,lastPhysical;};
-    static constexpr unsigned kDirectSlots=4;
-    DirectSlot directSlots[kDirectSlots]={};
-    IOMemoryMap *mdpMap=nullptr;
+    static constexpr unsigned kDirectSlots=8;
+    DirectSlot directSlots[kDirectSlots];   // no initializer: IOKit objects are zero-allocated
+    IOMemoryMap *mdpMap=nullptr,*mdssMap;
     volatile uint32_t *mdp=nullptr;
     uint64_t *directPages=nullptr;
+    uint32_t *scaleRowBuf,*scaleXLo,*scaleXHi;
+    uint16_t *scaleXW;
+    uint32_t scaleCapW;
+    uint64_t lastHwVblankAbs;
+    uint32_t lastHwVblankSeq;
+    uint32_t hwVblankIdleCount;
+    bool gopHwVblank;
+    IOInterruptEventSource *vblankWakeSource;
+    void hwVblankEnsureArmed() {
+        if(!gopHwVblank || !gHwVblank.lock || !gHwVblank.attached || gHwVblank.failed)return;
+        hwVblankIdleCount=0;
+        if(gHwVblank.active)return;
+        const IOInterruptState st=IOSimpleLockLockDisableInterrupt(gHwVblank.lock);
+        if(gHwVblank.attached && !gHwVblank.failed && !gHwVblank.active)hwVblankSetLocked(true);
+        IOSimpleLockUnlockEnableInterrupt(gHwVblank.lock,st);
+    }
+    bool ensureScaleScratch(uint32_t width) {
+        if(!width || width>16384)return false;
+        if(scaleCapW>=width && scaleRowBuf && scaleXLo && scaleXHi && scaleXW)return true;
+        freeScaleScratch();
+        scaleRowBuf=static_cast<uint32_t *>(IOMallocData(size_t(width)*sizeof(uint32_t)));
+        scaleXLo=static_cast<uint32_t *>(IOMallocData(size_t(width)*sizeof(uint32_t)));
+        scaleXHi=static_cast<uint32_t *>(IOMallocData(size_t(width)*sizeof(uint32_t)));
+        scaleXW=static_cast<uint16_t *>(IOMallocData(size_t(width)*sizeof(uint16_t)));
+        if(!scaleRowBuf || !scaleXLo || !scaleXHi || !scaleXW){freeScaleScratch();return false;}
+        scaleCapW=width;
+        return true;
+    }
+    void freeScaleScratch() {
+        if(scaleRowBuf){IOFreeData(scaleRowBuf,size_t(scaleCapW)*sizeof(uint32_t));scaleRowBuf=nullptr;}
+        if(scaleXLo){IOFreeData(scaleXLo,size_t(scaleCapW)*sizeof(uint32_t));scaleXLo=nullptr;}
+        if(scaleXHi){IOFreeData(scaleXHi,size_t(scaleCapW)*sizeof(uint32_t));scaleXHi=nullptr;}
+        if(scaleXW){IOFreeData(scaleXW,size_t(scaleCapW)*sizeof(uint16_t));scaleXW=nullptr;}
+        scaleCapW=0;
+    }
     IOTimerEventSource *latchTimer=nullptr;
     const OriginalLegacySwapRequest *latchRequest=nullptr;
     uint64_t latchStart=0,directClock=0,lastConfirmedLatchUs=0,obsValidatedUs=0;
@@ -698,6 +833,55 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     static void fenceWakeFired(OSObject *owner,IOInterruptEventSource *,int) {
         static_cast<NativeLegacyDisplay *>(owner)->fenceTick(true);
     }
+    static void hwVblankFired(OSObject *owner,IOInterruptEventSource *,int) {
+        static_cast<NativeLegacyDisplay *>(owner)->hwVblankTick();
+    }
+    void hwVblankTick() {
+        if(!directOn || !gHwVblank.lock)return;
+        uint64_t absTime=0,contTime=0;
+        uint32_t seq=0;
+        const IOInterruptState st=IOSimpleLockLockDisableInterrupt(gHwVblank.lock);
+        absTime=gHwVblank.absTime;
+        contTime=gHwVblank.contTime;
+        seq=gHwVblank.seq;
+        IOSimpleLockUnlockEnableInterrupt(gHwVblank.lock,st);
+        if(!absTime || seq==lastHwVblankSeq)return;
+        lastHwVblankSeq=seq;
+        __atomic_fetch_add(&native_legacy_hw_vblank_stats[2],1ull,__ATOMIC_RELAXED);
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+        if(vsyncInterval && lastHwVblankAbs && absTime>lastHwVblankAbs) {
+            if(periodEst.observe(absTime,lastHwVblankAbs,vsyncInterval)) {
+                measuredPeriod=periodEst.measured;
+            }
+        }
+#endif
+        vsyncPllAnchor=absTime;
+        lastHwVblankAbs=absTime;
+        if(vsyncWanted() && vsyncInterval) {
+            const uint64_t effPeriod=measuredPeriod?measuredPeriod:vsyncInterval;
+            native_legacy_vsync_notify(this,absTime,contTime,effPeriod);
+            native_legacy_vsync_observed(1,vsyncHz);
+            if(vsyncTimer) {
+                vsyncNext=absTime+effPeriod*2ull;
+                vsyncArmed=true;
+                vsyncTimer->wakeAtTime(vsyncNext);
+            }
+        }
+        if(timedKickDeferred){timedKickDeferred=false;kickSwapQueue();}
+        if(latchRequest && mdp && !(mdp[kCtlFlush/4]&0x3)) {
+            if(latchTimer)latchTimer->cancelTimeout();
+            latchCoarseWake=false;
+            __atomic_fetch_add(&native_legacy_hw_vblank_stats[3],1ull,__ATOMIC_RELAXED);
+            latchTick();
+        }
+        if(vsyncWanted() || latchRequest || stagedRequest) {
+            hwVblankIdleCount=0;
+        } else if(++hwVblankIdleCount>=60u) {
+            const IOInterruptState st2=IOSimpleLockLockDisableInterrupt(gHwVblank.lock);
+            hwVblankSetLocked(false);
+            IOSimpleLockUnlockEnableInterrupt(gHwVblank.lock,st2);
+        }
+    }
     bool presentNotDue(const OriginalLegacySwapRequest *request) {
         if(!gopTimedPresent || !request || !vsyncInterval || (!vsyncArmed && !latchRequest))return false;
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
@@ -767,6 +951,44 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         native_legacy_e1_stats[0]=gopSurfaceFence?1ull:0ull;
         directOn=true;
         __atomic_store_n(&gDirectDisplay,this,__ATOMIC_RELEASE);
+        unsigned vblMode=1;PE_parse_boot_argn("gop-hw-vblank",&vblMode,sizeof(vblMode));
+        gopHwVblank=(vblMode!=0);
+        if(gopHwVblank && &armcpu_spi_attach && &armcpu_spi_mask) {
+            IODeviceMemory *mdssMem=IODeviceMemory::withRange(0xae00000,0x1000);
+            mdssMap=mdssMem?mdssMem->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;
+            if(mdssMem)mdssMem->release();
+            volatile uint32_t *mdssRegs=mdssMap?reinterpret_cast<volatile uint32_t *>(mdssMap->getVirtualAddress()):nullptr;
+            if(mdssRegs) {
+                vblankWakeSource=IOInterruptEventSource::interruptEventSource(this,&NativeLegacyDisplay::hwVblankFired);
+                if(vblankWakeSource && loop->addEventSource(vblankWakeSource)==kIOReturnSuccess) {
+                    vblankWakeSource->enable();
+                    if(!gHwVblank.lock)gHwVblank.lock=IOSimpleLockAlloc();
+                    const bool cleanState=((mdssRegs[0x10/4]&~1u)==0) && ((mdp[0x10/4]&~kHwVblankBit)==0);
+                    if(gHwVblank.lock && cleanState) {
+                        const IOInterruptState st=IOSimpleLockLockDisableInterrupt(gHwVblank.lock);
+                        gHwVblank.mdss=mdssRegs;
+                        gHwVblank.mdp=mdp;
+                        gHwVblank.wakeSource=vblankWakeSource;
+                        gHwVblank.failed=false;
+                        gHwVblank.active=false;
+                        IOSimpleLockUnlockEnableInterrupt(gHwVblank.lock,st);
+                        if(armcpu_spi_attach(kHwVblankIntid,false,hwVblankIrq,nullptr,nullptr,nullptr)==kIOReturnSuccess) {
+                            const IOInterruptState st2=IOSimpleLockLockDisableInterrupt(gHwVblank.lock);
+                            gHwVblank.attached=true;
+                            if(!gHwVblank.failed)hwVblankSetLocked(true);
+                            IOSimpleLockUnlockEnableInterrupt(gHwVblank.lock,st2);
+                            __atomic_store_n(&native_legacy_hw_vblank_stats[0],1ull,__ATOMIC_RELAXED);
+                        } else {
+                            const IOInterruptState st2=IOSimpleLockLockDisableInterrupt(gHwVblank.lock);
+                            gHwVblank.mdss=nullptr;gHwVblank.mdp=nullptr;gHwVblank.wakeSource=nullptr;
+                            IOSimpleLockUnlockEnableInterrupt(gHwVblank.lock,st2);
+                        }
+                    }
+                } else {
+                    OSSafeReleaseNULL(vblankWakeSource);
+                }
+            }
+        }
     }
     // The diagnostic screenshot reads the boot memory, which the display no longer scans: draw the surface on screen into it (rows of the
     // visible width) so the picture shows what the panel shows.
@@ -832,6 +1054,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         args.bootMap->release();
     }
     void flip(uint32_t iova,uint32_t stride) {
+        hwVblankEnsureArmed();
         shownStride=stride;
         for(uint32_t vig:kVig){mdp[(vig+0x14)/4]=iova;mdp[(vig+0x24)/4]=stride&0xffff;}
         __asm__ volatile("dsb sy" ::: "memory");
@@ -1000,7 +1223,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             native_adreno_arm_display_watch(e1SurfTarget[0],e1SurfTarget[1],fenceTarget,useSurf);
             fenceTimer->setTimeoutUS(12000);
         } else {
-            fenceTimer->setTimeoutUS(200);
+            fenceTimer->setTimeoutUS(100);
         }
         return false;
     }
@@ -1084,11 +1307,16 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         const OriginalLegacySwapRequest *next=firstUntaken();
         if(!next || !isValidated(next))return;
         if(presentNotDue(next))return;
+        uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+        uint32_t srect[4]={},drect[4]={};
+        memcpy(srect,reinterpret_cast<const unsigned char *>(next)+kRequestRect0,sizeof(srect));
+        memcpy(drect,reinterpret_cast<const unsigned char *>(next)+kRequestRect1,sizeof(drect));
+        if(srect[0]!=0 || srect[1]!=0 || srect[2]!=width || srect[3]!=height ||
+           drect[0]!=0 || drect[1]!=0 || drect[2]!=width || drect[3]!=height)return;
         OSObject *surface=nullptr;
         memcpy(&surface,reinterpret_cast<const unsigned char *>(next)+kRequestSurfaces,sizeof(surface));
         if(!surface || !surface->metaCast("IOSurface"))return;
         IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
-        uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
         const uint64_t sourceStride=native_legacy_surface_stride(surface);
         const uint64_t allocation=native_legacy_surface_allocation(surface);
         const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);
@@ -1111,7 +1339,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(!latchTimer)return;
         if(!gopVsyncPll) {
             latchCoarseWake=false;
-            latchTimer->setTimeoutUS(500);
+            latchTimer->setTimeoutUS(200);
             return;
         }
         const uint64_t now=mach_absolute_time();
@@ -1120,7 +1348,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         latchCoarseWake=plan.coarseWake;
         switch(plan.mode) {
         case native_latch::Mode::LegacyTimeout500US:
-            latchTimer->setTimeoutUS(500);
+            latchTimer->setTimeoutUS(200);
             break;
         case native_latch::Mode::CoarseWakeAt:
             ++latchCoarseSleeps;
@@ -1135,7 +1363,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         case native_latch::Mode::FineTimeout150US:
             ++latchFinePolls;
             __atomic_store_n(&native_legacy_latch_stats[1],latchFinePolls,__ATOMIC_RELAXED);
-            latchTimer->setTimeoutUS(150);
+            latchTimer->setTimeoutUS(100);
             break;
         }
     }
@@ -1155,12 +1383,13 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(late)native_legacy_direct[3]=native_legacy_direct[3]+1;
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
         if(!pending) {
-            if(!late && vsyncInterval) {
+            const bool hwPeriodFresh=lastHwVblankAbs && latchNow>=lastHwVblankAbs && vsyncInterval && (latchNow-lastHwVblankAbs)<=vsyncInterval*2ull;
+            if(!late && vsyncInterval && !hwPeriodFresh) {
                 if(periodEst.observe(latchNow,lastConfirmedLatchAbs,vsyncInterval)) {
                     measuredPeriod=periodEst.measured;
                 }
                 lastConfirmedLatchAbs=latchNow;
-            } else {
+            } else if(late || !vsyncInterval) {
                 periodEst.spanCount=0;
                 lastConfirmedLatchAbs=0;
             }
@@ -1294,6 +1523,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // Selector 72's registration of a vsync client ends in kickSwapQueue (slot 290), which arms the tick; the tick stops by itself once
     // the last client is removed.
     void armVsync() {
+        if(vsyncWanted())hwVblankEnsureArmed();
         if(!vsyncTimer || vsyncArmed || !vsyncWanted())return;
         vsyncArmed=true;vsyncNext=mach_absolute_time()+vsyncInterval;
         vsyncTimer->wakeAtTime(vsyncNext);native_legacy_vsync_observed(0,vsyncHz);
@@ -1304,10 +1534,15 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(!vsyncTimer)return;
         if(!vsyncWanted()){native_legacy_vsync_observed(2,vsyncHz);return;}
         const uint64_t now=mach_absolute_time();
-        native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);
-        native_legacy_vsync_observed(1,vsyncHz);
-        vsyncNext+=vsyncInterval;
-        if(vsyncNext<=now){vsyncNext=now+vsyncInterval;native_legacy_vsync_observed(3,vsyncHz);}
+        const uint64_t effPeriod=measuredPeriod?measuredPeriod:vsyncInterval;
+        const bool hwFresh=lastHwVblankAbs && now>=lastHwVblankAbs && effPeriod && (now-lastHwVblankAbs)<(effPeriod*3ull)/2ull;
+        if(!hwFresh) {
+            native_legacy_vsync_notify(this,now,mach_continuous_time(),effPeriod);
+            native_legacy_vsync_observed(1,vsyncHz);
+            __atomic_fetch_add(&native_legacy_hw_vblank_stats[5],1ull,__ATOMIC_RELAXED);
+        }
+        vsyncNext+=effPeriod;
+        if(vsyncNext<=now){vsyncNext=now+effPeriod;native_legacy_vsync_observed(3,vsyncHz);}
         if(gopVsyncPll && vsyncInterval && vsyncPllMaxSlew && vsyncPllAnchor &&
            now>=vsyncPllAnchor && (now-vsyncPllAnchor)<=vsyncInterval*16ull && vsyncNext>vsyncPllAnchor) {
             const uint64_t rem=(vsyncNext-vsyncPllAnchor)%vsyncInterval;
@@ -1339,8 +1574,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(loop->addEventSource(timer)!=kIOReturnSuccess){timer->release();return;}
         nanoseconds_to_absolutetime(1000000000ull/hz,&vsyncInterval);
         nanoseconds_to_absolutetime(500000ull,&vsyncPllMaxSlew);
-        nanoseconds_to_absolutetime(300000ull,&latchLeadAbs);
-        nanoseconds_to_absolutetime(150000ull,&latchPollAbs);
+        nanoseconds_to_absolutetime(200000ull,&latchLeadAbs);
+        nanoseconds_to_absolutetime(100000ull,&latchPollAbs);
         if(vsyncInterval && vsyncPllMaxSlew>vsyncInterval/4)vsyncPllMaxSlew=vsyncInterval/4;
         vsyncHz=hz;vsyncTimer=timer;native_legacy_vsync_observed(4,hz);
         // A client may already have registered: arm under the gate, like the registration does.
@@ -1366,7 +1601,7 @@ public:
         };
         if(loop)loop->runAction(action,this,&args);else finishGpuSwap(status);
     }
-    void free() override {stopVsync();if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();}
+    void free() override {stopVsync();freeScaleScratch();if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();}
     void stop(IOService *provider) override {
         stopVsync();
         transferred=false;for(unsigned i=0;i<8;++i){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}
@@ -1398,9 +1633,20 @@ public:
         if(auto *loop=getWorkLoop())loop->runAction(revoke,this);
         else revoke(this,nullptr,nullptr,nullptr,nullptr);
         if(&native_adreno_register_display_wake)native_adreno_register_display_wake(nullptr,nullptr);
+        if(gHwVblank.lock) {
+            const IOInterruptState st=IOSimpleLockLockDisableInterrupt(gHwVblank.lock);
+            hwVblankSetLocked(false);
+            if(gHwVblank.attached && &armcpu_spi_mask)armcpu_spi_mask(kHwVblankIntid,true);
+            gHwVblank.wakeSource=nullptr;gHwVblank.mdss=nullptr;gHwVblank.mdp=nullptr;
+            IOSimpleLockUnlockEnableInterrupt(gHwVblank.lock,st);
+        }
+        if(vblankWakeSource){vblankWakeSource->disable();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(vblankWakeSource);OSSafeReleaseNULL(vblankWakeSource);}
+        OSSafeReleaseNULL(mdssMap);
+        lastHwVblankAbs=0;lastHwVblankSeq=0;gopHwVblank=false;
         if(fenceWakeSource){fenceWakeSource->disable();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(fenceWakeSource);OSSafeReleaseNULL(fenceWakeSource);}
         if(fenceTimer){fenceTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(fenceTimer);OSSafeReleaseNULL(fenceTimer);}
         if(latchTimer){latchTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(latchTimer);OSSafeReleaseNULL(latchTimer);}
+        freeScaleScratch();
         vsyncPllAnchor=0;latchCoarseWake=false;periodEst.reset();measuredPeriod=0;lastConfirmedLatchAbs=0;
         directOn=false;
         if(logicalPM){PMstop();logicalPM=false;}
@@ -1580,11 +1826,20 @@ public:
         IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
         PE_Video video={};
         uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+        uint32_t srect[4]={},drect[4]={};
+        memcpy(srect,reinterpret_cast<const unsigned char *>(request)+kRequestRect0,sizeof(srect));
+        memcpy(drect,reinterpret_cast<const unsigned char *>(request)+kRequestRect1,sizeof(drect));
+        const bool scaled=(srect[0]!=0 || srect[1]!=0 || srect[2]!=width || srect[3]!=height ||
+                           drect[0]!=0 || drect[1]!=0 || drect[2]!=width || drect[3]!=height);
+        const uint32_t reqW=scaled?(srect[0]+srect[2]):width;
+        const uint32_t reqH=scaled?(srect[1]+srect[3]):height;
         uint64_t length=(uint64_t)width*height*4;
         uint64_t sourceStride=native_legacy_surface_stride(surface);
         uint64_t allocation=native_legacy_surface_allocation(surface);
-        if(!memory || !memory->metaCast("IOMemoryDescriptor") || !native_legacy_surface_bounds(width,height,sourceStride,allocation,memory->getLength()) ||
-           native_legacy_surface_width(surface)<width || native_legacy_surface_height(surface)<height ||
+        if(!memory || !memory->metaCast("IOMemoryDescriptor") ||
+           !reqW || !reqH || reqW>6144 || reqH>4096 ||
+           !native_legacy_surface_bounds(reqW,reqH,sourceStride,allocation,memory->getLength()) ||
+           native_legacy_surface_width(surface)<reqW || native_legacy_surface_height(surface)<reqH ||
            !nativeScanoutFormat(native_legacy_surface_format(surface),native_legacy_surface_planes(surface)) ||
            PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||
            video.v_width!=width || video.v_height!=height || video.v_depth!=32 || video.v_rotate ||
@@ -1599,7 +1854,7 @@ public:
         noteSurface(surface,memory);
         const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);
         const bool half=nativeHalf(format,planes);
-        if(half) {
+        if(half && !scaled) {
             // Every 32nd half-float frame: the centre pixel's four raw components and the sample count, for the boot log. They tell
             // whether a compositor writes linear or encoded values (a mid grey is 0.214 linear and 0.5 encoded).
             static uint32_t tick;
@@ -1613,7 +1868,7 @@ public:
                 }
             }
         }
-        if(directOn && !half && !gpuBypass && latchRequest)stat(5);
+        if(directOn && !half && !scaled && !gpuBypass && latchRequest)stat(5);
         if(phase1) {
             Phase1Write update;
             if(obsGet(5)!=sourceStride) {
@@ -1622,7 +1877,7 @@ public:
             }
             obsSet(6,format);obsSet(7,planes);
         }
-        if(directOn && !half && !gpuBypass && !latchRequest) {
+        if(directOn && !half && !scaled && !gpuBypass && !latchRequest) {
             const int slot=directSlot(surface,memory);
             if(!gpuWrote(request,slot>=0?&directSlots[slot]:nullptr,&pendingE1)) {transferred=true;return;}
             if(slot>=0) {
@@ -1653,10 +1908,11 @@ public:
             native_legacy_direct[7]=native_legacy_direct[7]+1;
         }
         if(snapshotPin.deferFallbackKickIfActive())return;
+        if(scaled && directOn && !gpuBypass && !gpuWrote(request,nullptr,&pendingE1)) {transferred=true;return;}
         directToBoot();
         noteScanTaken(request,&scanBlank);
         stat(7);note(7,-1,request);
-        if(!gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
+        if(!scaled && !gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
             // The GPU writes the scanout memory behind the CPU's back: the differential copy's picture of it is stale from now on.
             native_legacy_swap_stage(1);countFormat(half?7:6);
             obsPath(half?3:2);
@@ -1681,14 +1937,37 @@ public:
         if(half) {
             if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
             uint64_t copyStart;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyStart));
-            if(!convertHalfRows(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),bootMapping->getLength(),video.v_rowBytes,
-                reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,width,height)) {
+            const bool ok=scaled
+                ? (ensureScaleScratch(width) && convertHalfScaledRows(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
+                    bootMapping->getLength(),video.v_rowBytes,width,height,drect[0],drect[1],drect[2],drect[3],
+                    reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,
+                    srect[0],srect[1],srect[2],srect[3],scaleRowBuf))
+                : convertHalfRows(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),bootMapping->getLength(),video.v_rowBytes,
+                    reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,width,height);
+            if(!ok) {
                 OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
             }
             __asm__ volatile("dsb sy" ::: "memory");
             {uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,length);}
             shadowValid=false;OSSafeReleaseNULL(source);transferred=true;countFormat(9);
             obsPath(5);
+            native_legacy_transfer_observed(kIOReturnSuccess,request,length);
+            finishTransfer(request,false,mach_absolute_time());
+            return;
+        }
+        if(scaled) {
+            if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
+            uint64_t copyStart;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyStart));
+            if(!ensureScaleScratch(width) || !native_legacy_scale_copy_bgra(
+                reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),bootMapping->getLength(),video.v_rowBytes,width,height,
+                drect[0],drect[1],drect[2],drect[3],
+                reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,
+                srect[0],srect[1],srect[2],srect[3],scaleRowBuf,scaleXLo,scaleXHi,scaleXW)) {
+                OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
+            }
+            __asm__ volatile("dsb sy" ::: "memory");
+            {uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,length);}
+            shadowValid=false;OSSafeReleaseNULL(source);transferred=true;countFormat(8);obsPath(4);
             native_legacy_transfer_observed(kIOReturnSuccess,request,length);
             finishTransfer(request,false,mach_absolute_time());
             return;
@@ -1980,23 +2259,26 @@ public:
             uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
             if(surface && surface->metaCast("IOSurface") && !surfaces[1] && !surfaces[2] && !surfaces[3] &&
                native_legacy_single_layer_state(word(kRequestMasks),word(kRequestMasks+4),word(kRequestMasks+8))) {
-                reason=3;bool rectangles=true;
-                const unsigned rectOffsets[]={kRequestRect0,kRequestRect1};
-                for(unsigned offset: rectOffsets) {
-                    uint32_t rect[4]={};memcpy(rect,bytes+offset,sizeof(rect));
-                    rectangles=rectangles && rect[0]==0 && rect[1]==0 && rect[2]==width && rect[3]==height;
-                }
+                reason=3;
+                uint32_t srect[4]={},drect[4]={};
+                memcpy(srect,bytes+kRequestRect0,sizeof(srect));
+                memcpy(drect,bytes+kRequestRect1,sizeof(drect));
+                const bool srcValid=srect[2]>0 && srect[3]>0 && srect[0]<=6144u && srect[1]<=4096u &&
+                    srect[2]<=6144u && srect[3]<=4096u && srect[0]+srect[2]<=6144u && srect[1]+srect[3]<=4096u;
+                const bool dstValid=drect[2]>0 && drect[3]>0 && drect[0]<=width && drect[1]<=height &&
+                    drect[2]<=width-drect[0] && drect[3]<=height-drect[1];
                 bool options=true;for(unsigned offset=kRequestOptions;offset<=kRequestOptions+8;offset+=4)options=options && word(offset)==0;
-                if(width && height && rectangles && options && word(kRequestDims)==width && word(kRequestDims+4)==height) {
+                if(width && height && srcValid && dstValid && options && word(kRequestDims)==width && word(kRequestDims+4)==height) {
                     reason=4;
                     IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
-                    // A surface larger than the display (rows or lines padded to the GPU's alignment) is accepted: only the visible rectangle,
-                    // which the request's rectangles already name as the whole display, is copied.
+                    // Accept native 1:1 surfaces (zero-copy DPU direct scanout) as well as scaled/letterboxed surfaces
+                    // (bilinear scanout fallback into boot GOP so System Settings resolution switches never hang or brick boot).
+                    const uint32_t needW=srect[0]+srect[2],needH=srect[1]+srect[3];
                     const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);
-                    if(native_legacy_surface_width(surface)>=width && native_legacy_surface_height(surface)>=height &&
+                    if(native_legacy_surface_width(surface)>=needW && native_legacy_surface_height(surface)>=needH &&
                        nativeScanoutFormat(format,planes) &&
                        memory && memory->metaCast("IOMemoryDescriptor") &&
-                       native_legacy_surface_bounds(width,height,native_legacy_surface_stride(surface),
+                       native_legacy_surface_bounds(needW,needH,native_legacy_surface_stride(surface),
                            native_legacy_surface_allocation(surface),memory->getLength())) {
                         reason=0;accepted=true;
                         countFormat(nativeHalf(format,planes)?2:format==0x26424741?1:0);
@@ -2164,8 +2446,8 @@ public:
                    !putNumber(attributes,"MaxVerticalImageSize",(height*254ULL/pitch+50)/100))break;
             }
             if(!putString(transport,"Upstream","Other") || !putString(transport,"Downstream","Other"))break;
-            if(!putNumber(source,"MaxSrcBufferWidth",16384) || !putNumber(source,"MaxSrcBufferHeight",16384) ||
-               !putNumber(source,"MaxSrcRectWidth",8192) || !putNumber(source,"MaxSrcRectTotal",0) ||
+            if(!putNumber(source,"MaxSrcBufferWidth",6144) || !putNumber(source,"MaxSrcBufferHeight",4096) ||
+               !putNumber(source,"MaxSrcRectWidth",6144) || !putNumber(source,"MaxSrcRectTotal",6144ULL*4096ULL) ||
                !putNumber(source,"IOMFBMaxCompressedSizeInBytes",0))break;
             if(!putNumber(scaling,"RGBLayer_MinScaleFraction",4) || !putNumber(scaling,"RGBLayer_MaxScale",4))break;
             done=setProperty("DisplayAttributes",attributes) && setProperty("Transport",transport) && setProperty("ColorElements",colors) &&
