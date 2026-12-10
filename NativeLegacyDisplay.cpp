@@ -315,7 +315,7 @@ extern "C" IOReturn armcpu_spi_attach(uint32_t intid,bool edge,void (*handler)(v
 extern "C" IOReturn armcpu_spi_mask(uint32_t intid,bool masked) __attribute__((weak_import));
 // Hardware DPU VBlank IRQ telemetry (SM8550 MDSS 0xae00000 / MDP 0xae01000, GIC SPI 83, INTF_1 VSync bit 27):
 // [0] attached, [1] hard irqs, [2] workloop ticks, [3] instant latches, [4] storm/unknown masks, [5] sw fallback vsyncs.
-extern "C" { volatile uint64_t native_legacy_hw_vblank_stats[6]; }
+extern "C" { volatile uint64_t native_legacy_hw_vblank_stats[6]; volatile uint32_t native_legacy_panel_off; }
 struct HwVblankState {
     IOSimpleLock *lock;
     volatile uint32_t *mdss;
@@ -1723,6 +1723,12 @@ public:
     IOReturn setPowerState(unsigned long ordinal,IOService *device) override {
         if(!logicalPM)return IOMobileFramebufferLegacy::setPowerState(ordinal,device);
         if(ordinal>1 || !bootMapping){native_legacy_pm_observed(3,kIOReturnUnsupported,ordinal);return kIOReturnUnsupported;}
+        __atomic_store_n(&native_legacy_panel_off,ordinal==0?1u:0u,__ATOMIC_RELEASE);
+        if(ordinal==0 && gHwVblank.lock && gHwVblank.attached) {
+            const IOInterruptState st=IOSimpleLockLockDisableInterrupt(gHwVblank.lock);
+            if(gHwVblank.active)hwVblankSetLocked(false);
+            IOSimpleLockUnlockEnableInterrupt(gHwVblank.lock,st);
+        }
         native_legacy_pm_observed(3,kIOReturnSuccess,ordinal);
         IOReturn status=IOMobileFramebufferLegacy::setPowerState(ordinal,device);
         native_legacy_pm_observed(4,status,ordinal);return status;
